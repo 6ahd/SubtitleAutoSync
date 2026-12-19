@@ -111,7 +111,7 @@ python=python  # on Windows, if "python3" is not found
 
 ## 3. Developers: add it to your player
 
-There are two ready-made engines with **identical results** (both tested against the same 480+ reference cases):
+There are two ready-made engines whose **single-shift alignment is identical** (both tested against the same 480+ reference cases). Sync in parts, dialogue-only matching, the reference track check and audio sync are in the Swift package only:
 
 | You are building… | Use |
 |---|---|
@@ -189,6 +189,20 @@ coordinator.subtitleDidLoad(slot: 0, id: sub.id, data: sub.data, fileName: sub.f
 coordinator.syncNow(slot: 0, id: sub.id, data: sub.data, fileName: sub.fileName)
 ```
 
+**No embedded subtitle? Audio sync** (Swift package only). Decode a few stretches of the film's audio to mono samples and let the engine place the subtitle by where people speak:
+
+```swift
+// Which stretches to decode (seconds), in reading order: 8-12 short ones spread over the film
+let plan = SpeechSamplingPlan.windows(duration: duration, bytesPerSecond: fileSize / duration)
+// Each stretch, decoded by your player: mono Float samples, 16 kHz
+let window = SpeechDetector.analyze(samples: samples, sampleRate: 16_000, startMs: startMs)
+// After at least SpeechSamplingPlan.minimumBeforeStopping stretches; stop as soon as it is .synced / .alreadyInSync
+let outcome = await engine.synchronize(subtitle: srtData, fileName: "movie.ar.srt",
+                                       speech: SpeechTimeline(windows: windows))
+```
+
+Your player does the decoding; the package has no decoder. On Apple platforms the system sound classifier tells speech from music. Elsewhere only loudness is used, which is less certain.
+
 Only the engine, no coordinator:
 
 ```swift
@@ -215,8 +229,15 @@ Only two kinds of desync can be fixed automatically and safely, and both are a s
 2. **Vote**: for 7 speeds (1, 25/23.976, 23.976/25, 25/24, 24/25, 24/23.976, 23.976/24), every subtitle line votes for "reference − subtitle" in 100 ms bins (±300 s). With the right speed almost all lines vote for the same bin, a sharp peak. The top peaks become candidates.
 3. **Refine** each candidate: pair every line with the nearest reference line (≤ 350 ms), correct with the median error twice, then a least-squares fit of speed and delay.
 4. **Decide**: apply only if ≥ 45 % of lines match, the result beats the best *different* solution by ≥ 20 points, and ≥ 20 lines match. A move under 250 ms counts as already in sync.
-5. **Different-cut check**: the beginning, middle and end thirds are checked separately. If one third prefers another delay, the subtitle is for another edit, so nothing is changed.
+5. **Different-cut check**: the beginning, middle and end thirds are checked separately. If one third prefers another delay, the subtitle is for another edit, so nothing is changed. The Swift package checks this even when the subtitle seems in sync already, and first tries to sync in parts (below).
 6. **Rewrite** only the time stamps, keeping the original format (comma/dot, hours, ASS centiseconds) and encoding.
+
+The Swift package adds:
+
+- **Sync in parts** (`SubtitleParts`): a subtitle for another cut (an extra scene, ad breaks) gets one delay per part. Every part needs enough lines and a clear lead over any other delay, and the finished file is checked again as a whole. If that is not convincing, nothing is changed. The result has `alignment.reason == "steps"`.
+- **Dialogue-only matching** (`DialogueLines`): songs, signs and notes like `[door slams]` are ignored when comparing. They are still kept and re-timed.
+- **Reference track check** (`ReferenceTrackCheck`): an embedded track that the video's other tracks contradict is never the reference.
+- **Audio sync** (`SpeechDetector`, `AudioAligner`): for videos without a usable embedded subtitle.
 
 A 2-hour movie with 1500 lines aligns in about 10-15 ms (Swift, release build).
 
@@ -252,6 +273,8 @@ CI runs both on every push (macOS + Linux).
 ## Credits
 
 Alignment engine ported from the DexWorld Kodi subtitle add-on (`service.subtitles.dexworld`), plus a three-segment different-cut check. Contains no code from GPL projects; NuvioTV Reshaped is only described as an idea in the design notes.
+
+The audio test fixtures come from *Tears of Steel*, © Blender Foundation, [mango.blender.org](https://mango.blender.org), CC BY 3.0: its English subtitle, and where speech was heard in six stretches of the film.
 
 ## License
 
