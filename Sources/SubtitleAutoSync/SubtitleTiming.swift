@@ -81,31 +81,100 @@ public enum SubtitleTiming {
 
     /// 所有字幕行的开始时间（毫秒，升序）。ASS 只取 Dialogue，跳过 Comment；结束早于开始的行忽略。
     public static func parseStarts(_ raw: [UInt8], name: String = "") -> [Int] {
+        timedLines(raw, name: name).filter { $0.endMs >= $0.startMs }.map(\.startMs).sorted()
+    }
+
+    /// The starts of the dialogue lines alone (`DialogueLines`), sorted; every line's when too few
+    /// are dialogue.
+    public static func parseDialogueStarts(_ raw: [UInt8], name: String = "") -> [Int] {
+        let lines = timedLines(raw, name: name, marksDialogue: true).filter { $0.endMs >= $0.startMs }
+        return dialogueOnly(lines).map(\.startMs).sorted()
+    }
+
+    /// Every line's start and end (ms), sorted by start: audio sync compares when a line is
+    /// on screen with when someone speaks. ASS Comment lines and lines ending before they
+    /// start are left out, as in `parseStarts`.
+    /// - Parameter dialogueOnly: Leaves songs, signs and sound notes out, as `parseDialogueStarts` does.
+    public static func parseIntervals(_ raw: [UInt8], name: String = "", dialogueOnly: Bool = false) -> [SubtitleInterval] {
+        var lines = timedLines(raw, name: name, marksDialogue: dialogueOnly).filter { $0.endMs > $0.startMs }
+        if dialogueOnly { lines = Self.dialogueOnly(lines) }
+        return lines.map { SubtitleInterval(startMs: $0.startMs, endMs: $0.endMs) }.sorted { $0.startMs < $1.startMs }
+    }
+
+    /// A line's times, and whether it's dialogue (always true when that wasn't asked).
+    private struct TimedLine {
+        var startMs: Int
+        var endMs: Int
+        var isDialogue: Bool
+    }
+
+    private static func dialogueOnly(_ lines: [TimedLine]) -> [TimedLine] {
+        let dialogue = lines.filter(\.isDialogue)
+        return dialogue.count >= DialogueLines.minimumLines ? dialogue : lines
+    }
+
+    private static func timedLines(_ raw: [UInt8], name: String, marksDialogue: Bool = false) -> [TimedLine] {
         let kind = detectKind(raw, name: name)
         let v = open(raw)
         let regex = kind == .ass ? assRegex : pairRegex
         let (ga, gb) = kind == .ass ? (4, 5) : (1, 3)
-        var out: [Int] = []
-        for m in regex.matches(in: v.text as String, range: NSRange(location: 0, length: v.text.length)) {
+        let matches = regex.matches(in: v.text as String, range: NSRange(location: 0, length: v.text.length))
+        var out: [TimedLine] = []
+        out.reserveCapacity(matches.count)
+        for (index, m) in matches.enumerated() {
             if kind == .ass, v.text.substring(with: m.range(at: 1)) != "Dialogue" { continue }
-            let a = timestampMs(v.text.substring(with: m.range(at: ga)))
-            let b = timestampMs(v.text.substring(with: m.range(at: gb)))
-            if b >= a { out.append(a) }
+            var isDialogue = true
+            if marksDialogue {
+                let from = m.range.location + m.range.length
+                let to = index + 1 < matches.count ? matches[index + 1].range.location : v.text.length
+                let rest = v.text.substring(with: NSRange(location: from, length: max(0, to - from)))
+                if kind == .ass {
+                    isDialogue = DialogueLines.isDialogue(assFields: String(rest.prefix { !$0.isNewline }))
+                } else {
+                    // The rest of the timing row (WebVTT settings), then rows up to the blank one.
+                    let rows = rest.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).dropFirst()
+                        .prefix { !$0.allSatisfy(\.isWhitespace) }
+                    isDialogue = DialogueLines.isDialogue(text: rows.joined(separator: "\n"))
+                }
+            }
+            out.append(TimedLine(startMs: timestampMs(v.text.substring(with: m.range(at: ga))),
+                                 endMs: timestampMs(v.text.substring(with: m.range(at: gb))), isDialogue: isDialogue))
         }
-        return out.sorted()
+        return out
     }
 
     /// 改写所有时间戳：新时间 = 旧时间 × scale + offsetMs。其他内容逐字节不变。
     /// 结束时间至少比开始晚 1 ms；负数时间夹到 0。
     public static func applyTransform(_ raw: [UInt8], scale: Double, offsetMs: Int, name: String = "") -> [UInt8] {
+        rewrite(raw, name: name) { start, end in
+            let move = { (t: Int) in max(0, Int((Double(t) * scale + Double(offsetMs)).rounded(.toNearestOrEven))) }
+            return (move(start), move(end))
+        }
+    }
+
+    /// Step-wise retiming (audio sync of another edit): each line moves by the offset of the last
+    /// step at or before its own start, so a line never straddles two steps. Times are scaled by
+    /// `scale` first. Everything else stays byte for byte.
+    public static func applySteps(_ raw: [UInt8], scale: Double, steps: [AudioStep], name: String = "") -> [UInt8] {
+        let sorted = steps.sorted { $0.fromMs < $1.fromMs }
+        return rewrite(raw, name: name) { start, end in
+            let offset = sorted.last(where: { $0.fromMs <= start })?.offsetMs ?? sorted.first?.offsetMs ?? 0
+            let move = { (t: Int) in max(0, Int((Double(t) * scale + Double(offset)).rounded(.toNearestOrEven))) }
+            return (move(start), move(end))
+        }
+    }
+
+    /// Rewrites every line's start and end with `retime` (original ms in, new ms out); the end
+    /// is kept at least 1 ms after the start. Everything else stays byte for byte.
+    static func rewrite(_ raw: [UInt8], name: String, retime: (Int, Int) -> (Int, Int)) -> [UInt8] {
         let kind = detectKind(raw, name: name)
         let v = open(raw)
         let regex = kind == .ass ? assRegex : pairRegex
         let (ga, gb) = kind == .ass ? (4, 5) : (1, 3)
 
-        func conv(_ t: String) -> Int {
-            let x = (Double(timestampMs(t)) * scale + Double(offsetMs)).rounded(.toNearestOrEven)
-            return max(0, Int(x))
+        func times(_ a0: String, _ b0: String) -> (Int, Int) {
+            let (na, nb) = retime(timestampMs(a0), timestampMs(b0))
+            return (na, max(na + 1, nb))
         }
 
         let matches = regex.matches(in: v.text as String, range: NSRange(location: 0, length: v.text.length))
@@ -117,8 +186,7 @@ public enum SubtitleTiming {
             for m in matches {
                 let ra = m.range(at: ga), rb = m.range(at: gb)
                 let a0 = v.text.substring(with: ra), b0 = v.text.substring(with: rb)
-                let na = conv(a0)
-                let nb = max(na + 1, conv(b0))
+                let (na, nb) = times(a0, b0)
                 out.append(contentsOf: raw[last..<ra.location])
                 out.append(contentsOf: Array(format(na, like: a0, kind: kind).utf8))
                 out.append(contentsOf: raw[(ra.location + ra.length)..<rb.location])
@@ -133,8 +201,7 @@ public enum SubtitleTiming {
             for m in matches {
                 let ra = m.range(at: ga), rb = m.range(at: gb)
                 let a0 = v.text.substring(with: ra), b0 = v.text.substring(with: rb)
-                let na = conv(a0)
-                let nb = max(na + 1, conv(b0))
+                let (na, nb) = times(a0, b0)
                 s += v.text.substring(with: NSRange(location: last, length: ra.location - last))
                 s += format(na, like: a0, kind: kind)
                 s += v.text.substring(with: NSRange(location: ra.location + ra.length,
