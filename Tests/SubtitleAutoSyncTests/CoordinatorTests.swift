@@ -109,7 +109,7 @@ final class CoordinatorTests: XCTestCase {
         XCTAssertGreaterThan(Double(zip(starts, Self.starts).filter { abs($0 - $1) <= 300 }.count), Double(Self.starts.count) * 0.98)
     }
 
-    func testDifferentCutWithThinEvidenceIsLeftAlone() {
+    func testDifferentCutWithThinEvidenceIsLeftAlone() async {
         // The last third belongs 5 s away, but only half of its lines say so: not enough to move it.
         let from = Self.starts.count * 2 / 3
         let sub = Self.starts.enumerated().map { index, start in

@@ -160,7 +160,11 @@ public enum SubtitleParts {
                 at += 1
             }
         }
-        return (1..<bins.count - 1).map { bins[$0 - 1] + bins[$0] + bins[$0 + 1] }
+        // Explicit types: Swift 6.0 on Linux times out type-checking this as one expression.
+        return (1..<bins.count - 1).map { (i: Int) -> Int in
+            let sides: Int = bins[i - 1] + bins[i + 1]
+            return sides + bins[i]
+        }
     }
 
     /// The cheapest walk: 0 for a line on a reference line (up to 0.5 for one nearly off it, so the
