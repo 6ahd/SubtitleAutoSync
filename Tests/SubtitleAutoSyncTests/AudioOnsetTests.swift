@@ -14,7 +14,9 @@ struct AudioOnsetTests {
         // On from the first frame (not a start: what came before wasn't heard), 100 ms off (too
         // short a pause), a 20 ms click after 200 ms off (not a word), then a word after 200 ms
         // more of quiet (a start).
-        let flags: [UInt8] = [1, 1, 1] + [0] * 10 + [1, 1] + [0] * 20 + [1, 1] + [0] * 20 + [1] * 12
+        // Built run by run: Swift 6.0 on Linux times out type-checking one long sum.
+        let runs: [(flag: UInt8, count: Int)] = [(1, 3), (0, 10), (1, 2), (0, 20), (1, 2), (0, 20), (1, 12)]
+        let flags: [UInt8] = runs.flatMap { [UInt8](repeating: $0.flag, count: $0.count) }
         let window = SpeechWindow(startMs: 5_000, flags: flags)
         #expect(AudioAligner.speechOnsets([window]) == [5_000 + 57 * 10])
     }
