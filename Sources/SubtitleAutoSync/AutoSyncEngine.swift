@@ -64,7 +64,7 @@ public struct SyncedSubtitle: Sendable {
 }
 
 public enum AutoSyncOutcome: Sendable {
-    /// 已对齐：用 data 替换正在显示的字幕。
+    /// 已对齐：用 data 替换正在显示的字幕。（alignment.reason == "steps"：按段移动，见 SubtitleParts）
     case synced(SyncedSubtitle)
     /// 本来就同步（移动不到 250 ms），保持原样。
     case alreadyInSync(AlignmentResult)
@@ -96,7 +96,7 @@ public enum CachePolicy: Sendable {
 ///
 /// 1. 解析外挂字幕的开始时间，少于 30 行直接放弃（发网络请求前先做这个检查）。
 /// 2. 取参照时间轴（MKV Cues；同一视频缓存 30 分钟，换字幕不重复读）。
-/// 3. 对齐 + 安全决策；决策为 sync 时再做三段一致性检查，通过才改写时间戳。
+/// 3. 对齐 + 安全决策；先试按段对齐（SubtitleParts），再对整体结果（包括“本来就同步”）做三段一致性检查。
 /// 4. 结果按“字幕内容 + 视频”缓存（只在内存里，App 可以自己持久化）。
 ///
 /// 引擎本身不碰播放器：调用方先立即显示原字幕，拿到 `.synced` 后再替换（并确认用户没有换字幕）。
@@ -235,20 +235,57 @@ public actor SubtitleAutoSyncEngine {
     /// 纯计算部分（无状态，可在任何线程调用）。
     public static func analyze(raw: [UInt8], starts: [Int], fileName: String, reference: [Int],
                                minMatch: Double = 0.45, segmentCheck: Bool = true) -> AutoSyncOutcome {
-        let res = SubtitleAligner.align(reference: reference, subtitle: starts)
-        switch SubtitleAligner.decide(res, minMatch: minMatch) {
-        case .inSync:
-            return .alreadyInSync(res)
-        case .unsure:
-            return .unsure(res)
-        case .sync:
-            if segmentCheck {
-                let check = SubtitleAligner.segmentCheck(reference: reference, subtitle: starts, result: res)
-                if !check.ok { return .differentCut(res, check) }
-            }
-            let out = SubtitleTiming.applyTransform(raw, scale: res.scale, offsetMs: res.offsetMs, name: fileName)
-            return .synced(SyncedSubtitle(data: Data(out), alignment: res, fromCache: false))
+        // Songs, signs and sound notes are left out first; a subtitle that only matches with them
+        // (its own lines mistaken for them) is matched whole.
+        let dialogue = SubtitleTiming.parseDialogueStarts(raw, name: fileName)
+        let first = decide(raw: raw, starts: dialogue, fileName: fileName, reference: reference,
+                           minMatch: minMatch, segmentCheck: segmentCheck)
+        if dialogue.count < starts.count, case .unsure = first {
+            return decide(raw: raw, starts: starts, fileName: fileName, reference: reference,
+                          minMatch: minMatch, segmentCheck: segmentCheck)
         }
+        return first
+    }
+
+    /// One look with the given lines: one shift for the whole film, or one per part when the parts
+    /// clearly fit better (`SubtitleParts`). The parts and the three sections are looked at even
+    /// when the whole seems in sync already: most of a film can be while its end is off.
+    private static func decide(raw: [UInt8], starts: [Int], fileName: String, reference: [Int],
+                               minMatch: Double, segmentCheck: Bool) -> AutoSyncOutcome {
+        let res = SubtitleAligner.align(reference: reference, subtitle: starts)
+        if segmentCheck, res.reason == nil,
+           let parts = SubtitleParts.fit(reference: reference, subtitle: starts, whole: res), parts.matched >= minMatch {
+            let out = SubtitleTiming.applyParts(raw, fit: parts, name: fileName)
+            // The whole result is checked again: it must now sit on the reference with one shift of none.
+            if confirms(raw: out, fileName: fileName, reference: reference, expected: parts) {
+                var alignment = res
+                alignment.scale = parts.scale
+                alignment.offsetMs = parts.steps[0].offsetMs
+                alignment.hits = parts.hits
+                alignment.total = parts.total
+                alignment.matched = parts.matched
+                alignment.maxMoveMs = parts.maxMoveMs
+                alignment.reason = "steps"
+                return .synced(SyncedSubtitle(data: Data(out), alignment: alignment, fromCache: false))
+            }
+        }
+        let decision = SubtitleAligner.decide(res, minMatch: minMatch)
+        guard decision != .unsure else { return .unsure(res) }
+        if segmentCheck {
+            let check = SubtitleAligner.segmentCheck(reference: reference, subtitle: starts, result: res)
+            if !check.ok { return .differentCut(res, check) }
+        }
+        if decision == .inSync { return .alreadyInSync(res) }
+        let out = SubtitleTiming.applyTransform(raw, scale: res.scale, offsetMs: res.offsetMs, name: fileName)
+        return .synced(SyncedSubtitle(data: Data(out), alignment: res, fromCache: false))
+    }
+
+    /// Whether a subtitle moved part by part now fits the reference as it is, in every section.
+    private static func confirms(raw: [UInt8], fileName: String, reference: [Int], expected: SubtitlePartsFit) -> Bool {
+        let moved = SubtitleTiming.parseDialogueStarts(raw, name: fileName)
+        let result = SubtitleAligner.align(reference: reference, subtitle: moved)
+        return result.reason == nil && result.maxMoveMs <= 400 && result.matched >= expected.matched - 0.15
+            && SubtitleAligner.segmentCheck(reference: reference, subtitle: moved, result: result).ok
     }
 
     static func loadReference(media: MediaSource, options: MatroskaCues.Options) async -> ReferenceLookup {
@@ -294,6 +331,7 @@ public extension AlignmentResult {
     }
 
     var changeZh: String {
+        if reason == "steps" { return "已按片段分别校正" }
         if abs(scale - 1.0) > 0.0005 {
             let names: [(Double, String)] = [(25.0 / 23.976, "23.976 与 25"), (25.0 / 24.0, "24 与 25"),
                                              (24.0 / 23.976, "23.976 与 24")]

@@ -16,7 +16,7 @@ final class CoordinatorTests: XCTestCase {
         func showToast(_ text: String) { toasts.append(text) }
     }
 
-    static let starts: [Int] = {
+    nonisolated static let starts: [Int] = {
         let raw = try! String(contentsOf: ParityTests.fixture("media/ref_en.srt"), encoding: .utf8)
         return raw.components(separatedBy: "\n").filter { $0.contains("-->") }
             .map { SubtitleTiming.timestampMs($0.components(separatedBy: " --> ")[0]) }
@@ -30,6 +30,12 @@ final class CoordinatorTests: XCTestCase {
             if let c = cutAt, Double(s - a0) > Double(a1 - a0) * c { t += cutShift }
             return "\(i + 1)\n\(SubtitleTiming.format(t, like: "00:00:00,000", kind: .pair)) --> \(SubtitleTiming.format(t + 1500, like: "00:00:00,000", kind: .pair))\nline \(i)\n"
         }.joined(separator: "\n").utf8)
+    }
+
+    /// Waits until `isDone`, at most 30 s: a busy machine may need longer than a fixed pause.
+    func settle(until isDone: @escaping @MainActor () -> Bool) async {
+        let deadline = Date().addingTimeInterval(30)
+        while !isDone(), Date() < deadline { try? await Task.sleep(nanoseconds: 20_000_000) }
     }
 
     func settle(_ seconds: Double = 1.0) async { try? await Task.sleep(nanoseconds: UInt64(seconds * 1e9)) }
@@ -77,25 +83,41 @@ final class CoordinatorTests: XCTestCase {
         coord.subtitleDidLoad(slot: 0, id: "B", data: Self.srt(shift: -3000), fileName: "b.srt", userInitiated: true)
         player.current[0] = "C"
         coord.subtitleDidLoad(slot: 0, id: "C", data: Self.srt(scale: 24.0 / 25.0), fileName: "c.srt", userInitiated: true)
-        await settle(1.5)
+        await settle { !player.replaced.isEmpty }
         XCTAssertEqual(player.replaced.map(\.id), ["C"])
         XCTAssertEqual(player.toasts.last, "字幕已自动同步：已校正 24 与 25 帧率差（匹配 100%）")
     }
 
-    func testDifferentCutIsNotApplied() async {
+    func testDifferentCutIsSyncedInParts() async {
         let player = MockPlayer()
         let coord = AutoSyncCoordinator(player: player, language: .zh)
         coord.mediaDidOpen(MediaSource(url: URL(string: "https://example.invalid/movie.mkv")!), mode: .ffmpegIndex)
         coord.setFFmpegReference(Self.starts)
         player.current[0] = "D"
-        // 70% 处多了一段 5 秒：DexWorld 原版会按多数段整体平移
+        // An extra 5 s at 70 %: one shift would leave the last part wrong, so each part gets its own.
         let data = Self.srt(shift: -2000, cutAt: 0.7, cutShift: -5000)
         let res = SubtitleAligner.align(reference: Self.starts, subtitle: SubtitleTiming.parseStarts([UInt8](data), name: "d.srt"))
-        XCTAssertEqual(SubtitleAligner.decide(res, minMatch: 0.45), .sync, "precondition: the plain DexWorld decision says sync")
+        XCTAssertEqual(SubtitleAligner.decide(res, minMatch: 0.45), .sync, "precondition: the plain decision says one shift fits")
         coord.subtitleDidLoad(slot: 0, id: "D", data: data, fileName: "d.srt", userInitiated: true)
-        await settle()
-        XCTAssertTrue(player.replaced.isEmpty)
-        XCTAssertEqual(player.toasts.last, "字幕和这个视频的剪辑版本不同（片中有一段对不上），保留原字幕")
+        await settle { !player.replaced.isEmpty }
+        XCTAssertEqual(player.replaced.map(\.id), ["D"])
+        let moved = SubtitleAutoSyncEngine.analyze(raw: [UInt8](data), starts: SubtitleTiming.parseStarts([UInt8](data), name: "d.srt"),
+                                                   fileName: "d.srt", reference: Self.starts)
+        guard case .synced(let synced) = moved else { return XCTFail("\(moved)") }
+        XCTAssertEqual(synced.alignment.reason, "steps")
+        let starts = SubtitleTiming.parseStarts([UInt8](synced.data), name: "d.srt")
+        XCTAssertGreaterThan(Double(zip(starts, Self.starts).filter { abs($0 - $1) <= 300 }.count), Double(Self.starts.count) * 0.98)
+    }
+
+    func testDifferentCutWithThinEvidenceIsLeftAlone() {
+        // The last third belongs 5 s away, but only half of its lines say so: not enough to move it.
+        let from = Self.starts.count * 2 / 3
+        let sub = Self.starts.enumerated().map { index, start in
+            index < from ? start + 2_000 : start + 7_000 + (index % 2 == 0 ? 0 : 900 + (index * 7919) % 900)
+        }
+        let raw = MadeUpFilm.srt(sub)
+        let outcome = SubtitleAutoSyncEngine.analyze(raw: raw, starts: sub.sorted(), fileName: "d.srt", reference: Self.starts)
+        guard case .differentCut = outcome else { return XCTFail("\(outcome)") }
     }
 
     func testManualButtonReusesSyncedButRecomputesNegative() async {
@@ -124,7 +146,7 @@ final class CoordinatorTests: XCTestCase {
         coord.setFFmpegReference(Self.starts)
         player.current[0] = "A"
         coord.subtitleDidLoad(slot: 0, id: "A", data: Self.srt(shift: 6500), fileName: "a.srt", userInitiated: true)
-        await settle()
+        await settle { !player.toasts.isEmpty }
         XCTAssertEqual(player.toasts.last, "تمت مزامنة الترجمة تلقائياً: تم تقديم الترجمة 6.5 ثانية (تطابق 100%)")
         var r = AlignmentResult()
         r.scale = 25.0 / 24.0
@@ -134,5 +156,8 @@ final class CoordinatorTests: XCTestCase {
         r.offsetMs = 4300
         XCTAssertEqual(r.change(.ar), "تم تأخير الترجمة 4.3 ثانية")
         XCTAssertEqual(r.change(.en), "moved 4.3 s later")
+        r.reason = "steps"
+        XCTAssertEqual(r.change(.en), "each part moved to match this cut of the video")
+        XCTAssertEqual(r.change(.zh), "已按片段分别校正")
     }
 }

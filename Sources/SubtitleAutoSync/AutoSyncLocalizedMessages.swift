@@ -10,6 +10,8 @@ public extension AlignmentResult {
     func change(_ lang: AutoSyncLanguage) -> String {
         if lang == .zh { return changeZh }
         let ar = lang == .ar
+        // Another cut of the video: each part moved by its own shift.
+        if reason == "steps" { return ar ? "تم ضبط كل جزء من الترجمة على نسخة الفيديو هذه" : "each part moved to match this cut of the video" }
         if abs(scale - 1.0) > 0.0005 {
             let names: [(Double, String)] = [(25.0 / 23.976, "23.976 ↔ 25"), (25.0 / 24.0, "24 ↔ 25"),
                                              (24.0 / 23.976, "23.976 ↔ 24")]

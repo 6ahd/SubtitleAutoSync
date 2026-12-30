@@ -134,6 +134,11 @@ public enum MatroskaCues {
             s += t.hearingImpaired ? 1 : 0
             return s - Double(min(t.cues.count, 3000)) / 1000.0
         }
+        // A track the file's other full ones contradict is mistimed: never the reference.
+        let voters = tracks.filter { usable($0) && !$0.forced && !$0.commentary }
+        let trusted = ReferenceTrackCheck.trusted(voters.map { .init(starts: $0.starts, isImage: $0.isImage) })
+        let mistimed = Set(zip(voters, trusted).filter { !$0.1 }.map(\.0.number))
+        let tracks = tracks.filter { !mistimed.contains($0.number) }
         for image in [false, true] {
             let pool = tracks.enumerated().filter { $0.element.isImage == image && usable($0.element) }
             if !pool.isEmpty {

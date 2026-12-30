@@ -18,6 +18,9 @@ public struct AlignmentResult: Equatable, Sendable {
     public var maxMoveMs: Int = 0
     /// 无法对齐的原因（目前只有 "too_few_lines"）。
     public var reason: String?
+    /// Audio sync only: how far the winning shift's peak stands above the others (standard
+    /// deviations); 0 when not measured.
+    public var peakStrength: Double = 0
 
     public init() {}
 
